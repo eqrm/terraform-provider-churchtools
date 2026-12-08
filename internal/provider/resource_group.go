@@ -373,6 +373,8 @@ func (r *groupResource) Create(ctx context.Context, req resource.CreateRequest, 
 	// is settled, so the error leaves only the field CT refused.
 	wantVis := plan.Visibility
 	plan.Visibility = haveRow.Visibility
+	wantSignUp := plan.SendDefaultSignUpMail
+	plan.SendDefaultSignUpMail = haveRow.SendDefaultSignUpMail
 	if informLeaderManaged(plan.InformLeader) && !plan.InformLeader.Equal(have) {
 		if _, err := r.client.Update(ctx, groupCollection, id, "PATCH",
 			client.Row{groupInformLeaderKey: plan.InformLeader.ValueBool()}); err != nil {
@@ -402,9 +404,8 @@ func (r *groupResource) Create(ctx context.Context, req resource.CreateRequest, 
 	}
 	plan.InformLeader = have
 	haveSignUp := haveRow.SendDefaultSignUpMail
-	if informLeaderManaged(plan.SendDefaultSignUpMail) && !plan.SendDefaultSignUpMail.Equal(haveSignUp) {
-		want := plan.SendDefaultSignUpMail
-		plan.SendDefaultSignUpMail = haveSignUp
+	if informLeaderManaged(wantSignUp) && !wantSignUp.Equal(haveSignUp) {
+		want := wantSignUp
 		if _, err := r.client.Update(ctx, groupCollection, id, "PATCH",
 			client.Row{groupSendSignUpMailKey: want.ValueBool()}); err != nil {
 			resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)

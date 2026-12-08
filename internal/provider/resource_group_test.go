@@ -566,7 +566,7 @@ func TestAccGroup_InformLeaderOnCreateIgnoredFails(t *testing.T) {
 		ProtoV6ProviderFactories: protoV6(),
 		Steps: []resource.TestStep{{
 			Config:      groupConfig(mock.URL, "Gruppe IL4", `  inform_leader = true`),
-			ExpectError: regexp.MustCompile(`(?s)ChurchTools hat die.*ignoriert`),
+			ExpectError: regexp.MustCompile(`^Error running apply: exit status 1\s+Error: ChurchTools hat die Änderung ignoriert`),
 		}},
 	})
 }
