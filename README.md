@@ -220,6 +220,13 @@ then ran live too (set `true` on create: held, plan clean; left out: state took 
 plan clean). Every write is read back, so a key CT ignores fails with "ChurchTools hat die
 Änderung ignoriert". Left out of config, the attribute is never sent.
 
+`send_default_sign_up_mail` on `churchtools_group` follows the same contract (read
+`settings.sendDefaultSignUpMail`, write a flat top-level `sendDefaultSignUpMail`), measured on
+eqrm-dev on 2026-12-08 with disposable groups, deleted afterwards: a POST carrying `false` answered
+200 and the group stood on `true`, so **POST ignores it** (a new group is always `true`); PATCH
+flat `true` and `false` each took and read back; a PATCH nesting it under `settings` changed
+nothing. Create PATCHes it after the POST. The provider path itself ran against the mock only.
+
 `group_role` (`/permissions/group_role/{pairingId}`, pairing resolved through
 `/groups/{id}/roles`) ran live on eqrm-dev on 2026-10-19 (sll_koblenz Mitglied,
 pairing 16829, [protocol and result in #26](https://github.com/eqrm/terraform-provider-churchtools/pull/26#issuecomment-6263338890)):

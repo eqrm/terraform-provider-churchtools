@@ -49,6 +49,12 @@ const groupCollection = "/groups"
 // 2026-10-26), so Create sets it with a PATCH after the POST. Every write is read
 // back, so a key CT ignores is a loud error, not silent drift.
 //
+// send_default_sign_up_mail ("Standard-E-Mail bei Anmeldung senden") is built like inform_leader:
+// Optional + Computed, read from `settings.sendDefaultSignUpMail`, written as a flat top-level
+// `sendDefaultSignUpMail`. PATCH takes it, POST ignores it and stands on true (measured on
+// eqrm-dev, 2026-12-08), so Create PATCHes it afterwards. While on, CT mails a member when a
+// write moves an existing membership to requested, active or waiting.
+//
 // visibility ("Sichtbarkeit") is Optional + Computed like inform_leader: left out, the
 // provider does not manage it (no diff, never sent, CT's value is read into state);
 // set, it is enforced and drift-detected. Read: `settings.visibility`. Write: a flat
@@ -84,6 +90,8 @@ type groupModel struct {
 	CampusID      types.String `tfsdk:"campus_id"`
 	InformLeader  types.Bool   `tfsdk:"inform_leader"`
 	Visibility    types.String `tfsdk:"visibility"`
+
+	SendDefaultSignUpMail types.Bool `tfsdk:"send_default_sign_up_mail"`
 
 	SubgroupPermissionDepth types.Int64 `tfsdk:"subgroup_permission_depth"`
 }
@@ -206,6 +214,16 @@ func (r *groupResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 					"Set, it is enforced and drift is reported.",
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
+			"send_default_sign_up_mail": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Description: "When true, ChurchTools mails a member (\"Deine Anmeldung zu ...\", \"Deine " +
+					"Teilnahmeanfrage für ...\") whenever a write moves an existing membership to requested, " +
+					"active or waiting, automatic rules included. ChurchTools turns it on for every new group. " +
+					"Left out, the provider does not manage it: no diff, nothing sent, the value ChurchTools " +
+					"holds is read into state. Set, it is enforced and drift is reported.",
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+			},
 			"visibility": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
@@ -264,6 +282,10 @@ var groupFields = []struct {
 // groupInformLeaderKey is the request key of inform_leader; the row serves it as
 // `settings.informLeader`.
 const groupInformLeaderKey = "informLeader"
+
+// groupSendSignUpMailKey is the request key of send_default_sign_up_mail; the row serves it as
+// `settings.sendDefaultSignUpMail`.
+const groupSendSignUpMailKey = "sendDefaultSignUpMail"
 
 // informLeaderManaged reports whether a value of inform_leader is set. Pass the
 // config value: with UseStateForUnknown an unset attribute plans as unknown on
@@ -330,11 +352,13 @@ func (r *groupResource) Create(ctx context.Context, req resource.CreateRequest, 
 	if gerr != nil {
 		want := plan.InformLeader
 		plan.InformLeader = types.BoolNull()
+		signUpManaged := informLeaderManaged(plan.SendDefaultSignUpMail)
+		plan.SendDefaultSignUpMail = types.BoolNull()
 		if plan.Visibility.IsUnknown() {
 			plan.Visibility = types.StringNull()
 		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
-		if want.IsUnknown() {
+		if want.IsUnknown() && !signUpManaged {
 			// Only the computed value is missing; the next refresh fills it. An error
 			// here would taint a group that was created correctly.
 			resp.Diagnostics.AddWarning("inform_leader der neuen Gruppe konnte nicht gelesen werden", gerr.Error())
@@ -377,6 +401,34 @@ func (r *groupResource) Create(ctx context.Context, req resource.CreateRequest, 
 		}
 	}
 	plan.InformLeader = have
+	haveSignUp := haveRow.SendDefaultSignUpMail
+	if informLeaderManaged(plan.SendDefaultSignUpMail) && !plan.SendDefaultSignUpMail.Equal(haveSignUp) {
+		want := plan.SendDefaultSignUpMail
+		plan.SendDefaultSignUpMail = haveSignUp
+		if _, err := r.client.Update(ctx, groupCollection, id, "PATCH",
+			client.Row{groupSendSignUpMailKey: want.ValueBool()}); err != nil {
+			resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+			resp.Diagnostics.AddError("Gruppe wurde angelegt, send_default_sign_up_mail aber nicht gesetzt",
+				fmt.Sprintf("send_default_sign_up_mail = %t: %s", want.ValueBool(), err.Error()))
+			return
+		}
+		after, err := r.client.Get(ctx, groupCollection, id)
+		if err != nil {
+			resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+			resp.Diagnostics.AddError("Gruppe konnte nach dem Speichern nicht gelesen werden", err.Error())
+			return
+		}
+		haveSignUp = groupFromRow(id, after).SendDefaultSignUpMail
+		plan.SendDefaultSignUpMail = haveSignUp
+		if !want.Equal(haveSignUp) {
+			resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
+			resp.Diagnostics.AddError("ChurchTools hat die Änderung ignoriert",
+				fmt.Sprintf("Die Änderung an %s/%s mit send_default_sign_up_mail = %t wurde angenommen, die Gruppe steht "+
+					"danach aber auf %s.", groupCollection, id, want.ValueBool(), haveSignUp))
+			return
+		}
+	}
+	plan.SendDefaultSignUpMail = haveSignUp
 	if depthManaged(wantDepth) {
 		got, err := r.writeDepth(ctx, id, wantDepth.ValueInt64())
 		plan.SubgroupPermissionDepth = got
@@ -403,7 +455,9 @@ func groupFromRow(id string, row client.Row) groupModel {
 		GroupStatusID: nestedIDString(row, "information", "groupStatusId"),
 		CampusID:      nestedIDString(row, "information", "campusId"),
 		InformLeader:  nestedBool(row, "settings", groupInformLeaderKey),
-		Visibility:    nestedString(row, "settings", groupVisibilityKey),
+
+		SendDefaultSignUpMail: nestedBool(row, "settings", groupSendSignUpMailKey),
+		Visibility:            nestedString(row, "settings", groupVisibilityKey),
 	}
 }
 
@@ -455,6 +509,11 @@ func (r *groupResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	}
 	var cfgInformLeader types.Bool
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("inform_leader"), &cfgInformLeader)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var cfgSignUpMail types.Bool
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("send_default_sign_up_mail"), &cfgSignUpMail)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -510,6 +569,9 @@ func (r *groupResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	}
 	if informLeaderManaged(cfgInformLeader) && !plan.InformLeader.Equal(state.InformLeader) {
 		body[groupInformLeaderKey] = plan.InformLeader.ValueBool()
+	}
+	if informLeaderManaged(cfgSignUpMail) && !plan.SendDefaultSignUpMail.Equal(state.SendDefaultSignUpMail) {
+		body[groupSendSignUpMailKey] = plan.SendDefaultSignUpMail.ValueBool()
 	}
 	if visibilityManaged(cfgVisibility) && !plan.Visibility.Equal(state.Visibility) {
 		body[groupVisibilityKey] = plan.Visibility.ValueString()
@@ -578,6 +640,14 @@ func (r *groupResource) Update(ctx context.Context, req resource.UpdateRequest, 
 				"aber auf %s. Prüfe in ChurchTools, ob dieses Feld für die Gruppe gesperrt ist, und passe die "+
 				"Konfiguration an den Wert an, der dort gilt.",
 				groupCollection, id, plan.InformLeader.ValueBool(), got.InformLeader))
+	}
+	if informLeaderManaged(cfgSignUpMail) && !plan.SendDefaultSignUpMail.Equal(got.SendDefaultSignUpMail) {
+		resp.Diagnostics.AddError(
+			"ChurchTools hat die Änderung ignoriert",
+			fmt.Sprintf("Die Änderung an %s/%s mit send_default_sign_up_mail = %t wurde angenommen, die Gruppe steht "+
+				"danach aber auf %s. Prüfe in ChurchTools, ob dieses Feld für die Gruppe gesperrt ist, und passe die "+
+				"Konfiguration an den Wert an, der dort gilt.",
+				groupCollection, id, plan.SendDefaultSignUpMail.ValueBool(), got.SendDefaultSignUpMail))
 	}
 	if visibilityManaged(cfgVisibility) && !plan.Visibility.Equal(got.Visibility) {
 		resp.Diagnostics.AddError(
