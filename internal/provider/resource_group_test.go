@@ -566,7 +566,7 @@ func TestAccGroup_InformLeaderOnCreateIgnoredFails(t *testing.T) {
 		ProtoV6ProviderFactories: protoV6(),
 		Steps: []resource.TestStep{{
 			Config:      groupConfig(mock.URL, "Gruppe IL4", `  inform_leader = true`),
-			ExpectError: regexp.MustCompile(`(?s)ChurchTools hat die.*ignoriert`),
+			ExpectError: regexp.MustCompile(`^Error running apply: exit status 1\s+Error: ChurchTools hat die Änderung ignoriert`),
 		}},
 	})
 }
@@ -749,4 +749,168 @@ func TestAccGroup_VisibilityIgnoredStillSetsInformLeader(t *testing.T) {
 	if got := mock.LastPatch("/groups"); got["informLeader"] != true {
 		t.Fatalf("inform_leader was not PATCHed after the visibility error: %v", got)
 	}
+}
+
+// send_default_sign_up_mail is Optional + Computed like inform_leader. The mock's new group
+// stands on true, as live CT does, so "unset" reads true only if the provider sent nothing.
+func TestAccGroup_SendDefaultSignUpMail(t *testing.T) {
+	mock := testmock.New()
+	defer mock.Close()
+	const addr = "churchtools_group.g"
+
+	sent := func(want map[string]any) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if got := mock.LastPatch("/groups"); !reflect.DeepEqual(got, want) {
+				t.Errorf("PATCH body = %v, want %v", got, want)
+			}
+			return nil
+		}
+	}
+	held := func(want bool) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			row := mock.Find("/groups", "name", "Gruppe SM")
+			if got := row["settings"].(map[string]any)["sendDefaultSignUpMail"]; got != want {
+				t.Errorf("CT holds sendDefaultSignUpMail = %v, want %v", got, want)
+			}
+			return nil
+		}
+	}
+	cfg := func(line string) string { return groupConfig(mock.URL, "Gruppe SM", line) }
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6(),
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(``),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "send_default_sign_up_mail", "true"),
+					func(*terraform.State) error {
+						if got := mock.LastPatch("/groups"); got != nil {
+							t.Errorf("unset send_default_sign_up_mail caused PATCH %v", got)
+						}
+						return nil
+					},
+				),
+			},
+			{Config: cfg(``), PlanOnly: true},
+			{
+				Config: cfg(`  send_default_sign_up_mail = false`),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "send_default_sign_up_mail", "false"),
+					sent(map[string]any{"sendDefaultSignUpMail": false}), held(false),
+				),
+			},
+			{Config: cfg(`  send_default_sign_up_mail = false`), PlanOnly: true},
+			{
+				PreConfig: func() { mock.ClearLastPatch("/groups") },
+				Config:    cfg(``),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(addr, "send_default_sign_up_mail", "false"),
+					sent(nil), held(false),
+				),
+			},
+			{
+				PreConfig: func() {
+					mock.Find("/groups", "name", "Gruppe SM")["settings"].(map[string]any)["sendDefaultSignUpMail"] = true
+				},
+				Config:   cfg(``),
+				PlanOnly: true,
+			},
+			{
+				Config:             cfg(`  send_default_sign_up_mail = false`),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg(`  send_default_sign_up_mail = false`),
+				Check:  resource.ComposeTestCheckFunc(held(false), sent(map[string]any{"sendDefaultSignUpMail": false})),
+			},
+		},
+	})
+}
+
+// Set on create: live CT ignores sendDefaultSignUpMail on POST, so it is PATCHed right after
+// and read back; together with inform_leader both land. A value CT already holds is not PATCHed.
+func TestAccGroup_SendDefaultSignUpMailOnCreate(t *testing.T) {
+	mock := testmock.New()
+	defer mock.Close()
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6(),
+		Steps: []resource.TestStep{
+			{
+				Config: groupConfig(mock.URL, "Gruppe SM2", "  send_default_sign_up_mail = false\n  inform_leader = true"),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("churchtools_group.g", "send_default_sign_up_mail", "false"),
+					resource.TestCheckResourceAttr("churchtools_group.g", "inform_leader", "true"),
+					func(*terraform.State) error {
+						if _, has := mock.LastPost("/groups")["sendDefaultSignUpMail"]; has {
+							t.Error("sendDefaultSignUpMail was sent on POST, which live CT ignores")
+						}
+						row := mock.Find("/groups", "name", "Gruppe SM2")
+						settings := row["settings"].(map[string]any)
+						if settings["sendDefaultSignUpMail"] != false || settings["informLeader"] != true {
+							t.Errorf("CT holds %v, want sendDefaultSignUpMail false and informLeader true", settings)
+						}
+						return nil
+					},
+				),
+			},
+			{Config: groupConfig(mock.URL, "Gruppe SM2", "  send_default_sign_up_mail = false\n  inform_leader = true"), PlanOnly: true},
+		},
+	})
+
+	mock2 := testmock.New()
+	defer mock2.Close()
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6(),
+		Steps: []resource.TestStep{{
+			Config: groupConfig(mock2.URL, "Gruppe SM2b", `  send_default_sign_up_mail = true`),
+			Check: func(*terraform.State) error {
+				if got := mock2.LastPatch("/groups"); got != nil {
+					t.Errorf("PATCH %v sent although CT already holds true", got)
+				}
+				return nil
+			},
+		}},
+	})
+}
+
+// CT ignoring the PATCH that sets send_default_sign_up_mail fails the apply, on create and on update.
+func TestAccGroup_SendDefaultSignUpMailIgnoredFails(t *testing.T) {
+	mock := testmock.New()
+	defer mock.Close()
+	mock.IgnoreOnPatch("/groups", 1001, "sendDefaultSignUpMail") // the mock's first create id
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6(),
+		Steps: []resource.TestStep{{
+			Config:      groupConfig(mock.URL, "Gruppe SM3", `  send_default_sign_up_mail = false`),
+			ExpectError: regexp.MustCompile(`(?s)ChurchTools hat die.*ignoriert`),
+		}},
+	})
+
+	mock2 := testmock.New()
+	defer mock2.Close()
+	mock2.Seed("/groups", 5003, map[string]any{
+		"name":        "Gruppe SM4",
+		"information": map[string]any{"groupTypeId": float64(11), "groupStatusId": float64(2), "campusId": nil},
+		"settings":    map[string]any{"sendDefaultSignUpMail": true},
+	})
+	mock2.IgnoreOnPatch("/groups", 5003, "sendDefaultSignUpMail")
+	imp := providerBlock(mock2.URL) + `
+import {
+  to = churchtools_group.g
+  id = "5003"
+}
+resource "churchtools_group" "g" {
+  name            = "Gruppe SM4"
+  group_type_id   = "11"
+  group_status_id = "2"
+`
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6(),
+		Steps: []resource.TestStep{
+			{Config: imp + "}"},
+			{Config: imp + "  send_default_sign_up_mail = false\n}", ExpectError: regexp.MustCompile(`(?s)ChurchTools hat die.*ignoriert`)},
+		},
+	})
 }
